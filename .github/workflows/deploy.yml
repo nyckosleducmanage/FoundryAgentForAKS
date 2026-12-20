@@ -1,0 +1,110 @@
+name: deploy
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+env:
+  ARM_USE_OIDC: "true"
+  ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+  ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+  ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+  TF_VAR_subscription_id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+  TF_VAR_readers: ${{ vars.READERS || '[]' }}
+  TF_IN_AUTOMATION: "true"
+  BACKEND: >-
+    -backend-config=resource_group_name=${{ vars.TFSTATE_RESOURCE_GROUP }}
+    -backend-config=storage_account_name=${{ vars.TFSTATE_STORAGE_ACCOUNT }}
+    -backend-config=container_name=tfstate
+
+jobs:
+  infra:
+    runs-on: ubuntu-latest
+    outputs:
+      project_endpoint: ${{ steps.out.outputs.project_endpoint }}
+      acr_name: ${{ steps.out.outputs.acr_name }}
+      acr_login_server: ${{ steps.out.outputs.acr_login_server }}
+      model_deployment_name: ${{ steps.out.outputs.model_deployment_name }}
+      rai_policy_path: ${{ steps.out.outputs.rai_policy_path }}
+    defaults:
+      run:
+        working-directory: infra
+    steps:
+      - uses: actions/checkout@v7
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_wrapper: false
+      - run: terraform init -input=false $BACKEND
+      - run: terraform plan -input=false -out=tfplan
+      - if: github.event_name != 'pull_request'
+        run: terraform apply -input=false tfplan
+      - id: out
+        if: github.event_name != 'pull_request'
+        run: |
+          for o in project_endpoint acr_name acr_login_server model_deployment_name rai_policy_path; do
+            echo "$o=$(terraform output -raw $o)" >> "$GITHUB_OUTPUT"
+          done
+
+  agents:
+    if: github.event_name != 'pull_request'
+    needs: infra
+    runs-on: ubuntu-latest
+    env:
+      TF_VAR_project_endpoint: ${{ needs.infra.outputs.project_endpoint }}
+      TF_VAR_model_deployment_name: ${{ needs.infra.outputs.model_deployment_name }}
+      TF_VAR_rai_policy_id: /subscriptions/${{ secrets.AZURE_SUBSCRIPTION_ID }}${{ needs.infra.outputs.rai_policy_path }}
+    defaults:
+      run:
+        working-directory: agents
+    steps:
+      - uses: actions/checkout@v7
+      - uses: azure/login@v3
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: Build and push image
+        working-directory: src/agent
+        run: |
+          image="${{ needs.infra.outputs.acr_login_server }}/foundry-agent"
+          az acr login --name "${{ needs.infra.outputs.acr_name }}"
+          docker build --platform linux/amd64 -t "$image:${{ github.sha }}" .
+          docker push "$image:${{ github.sha }}"
+          digest=$(az acr repository show --name "${{ needs.infra.outputs.acr_name }}" --image "foundry-agent:${{ github.sha }}" --query digest -o tsv)
+          echo "TF_VAR_image=$image@$digest" >> "$GITHUB_ENV"
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_wrapper: false
+      - run: terraform init -input=false $BACKEND
+      - run: terraform apply -input=false -auto-approve
+      - name: Wait for active versions and invoke agents
+        run: |
+          token=$(az account get-access-token --resource https://ai.azure.com --query accessToken -o tsv)
+          for agent in $(terraform output -json agent_versions | jq -r 'keys[]'); do
+            version=$(terraform output -json agent_versions | jq -r --arg a "$agent" '.[$a]')
+            for i in $(seq 1 60); do
+              status=$(curl -sf -H "Authorization: Bearer $token" "$TF_VAR_project_endpoint/agents/$agent/versions/$version?api-version=v1" | jq -r .status)
+              echo "$agent v$version: $status"
+              [ "$status" = "active" ] && break
+              [ "$status" = "failed" ] && exit 1
+              sleep 10
+            done
+            [ "$status" = "active" ] || exit 1
+            curl -sf -X POST -H "Authorization: Bearer $token" -H "Content-Type: application/json" \
+              "$TF_VAR_project_endpoint/agents/$agent/endpoint/protocols/openai/responses?api-version=v1" \
+              -d '{"input":"Introduce yourself in one sentence."}' | jq -r '.output[] | select(.type=="message") | .content[].text'
+            sessions="$TF_VAR_project_endpoint/agents/$agent/endpoint/sessions"
+            for id in $(curl -sf -H "Authorization: Bearer $token" "$sessions?api-version=v1" | jq -r '.data[] | select(.status!="stopped") | .agent_session_id'); do
+              curl -s -o /dev/null -X POST -H "Authorization: Bearer $token" -H "Content-Length: 0" "$sessions/$id:stop?api-version=v1"
+            done
+          done

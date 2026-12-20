@@ -1,0 +1,4 @@
+agent-framework-core==1.21.0
+agent-framework-foundry==1.14.0
+agent-framework-foundry-hosting==1.0.0b261002
+azure-identity==1.26.0

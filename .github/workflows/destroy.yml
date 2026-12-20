@@ -1,0 +1,51 @@
+name: destroy
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: Type "destroy" to confirm
+        required: true
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+env:
+  ARM_USE_OIDC: "true"
+  ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+  ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+  ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+  TF_VAR_subscription_id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+  TF_IN_AUTOMATION: "true"
+  BACKEND: >-
+    -backend-config=resource_group_name=${{ vars.TFSTATE_RESOURCE_GROUP }}
+    -backend-config=storage_account_name=${{ vars.TFSTATE_STORAGE_ACCOUNT }}
+    -backend-config=container_name=tfstate
+
+jobs:
+  destroy:
+    if: inputs.confirm == 'destroy'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_wrapper: false
+      - name: Destroy agents
+        working-directory: agents
+        run: |
+          endpoint=$(terraform -chdir=../infra init -input=false $BACKEND >/dev/null && terraform -chdir=../infra output -raw project_endpoint)
+          terraform init -input=false $BACKEND
+          terraform destroy -input=false -auto-approve \
+            -var project_endpoint="$endpoint" \
+            -var model_deployment_name=none \
+            -var rai_policy_id=/subscriptions/none/resourceGroups/none/providers/none/raiPolicies/none \
+            -var image="none@sha256:$(printf '0%.0s' {1..64})"
+      - name: Destroy infra
+        working-directory: infra
+        run: terraform destroy -input=false -auto-approve
